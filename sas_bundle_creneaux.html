@@ -145,6 +145,7 @@ label.btn.off{opacity:.5;pointer-events:none}
 .simsteps{font-size:.88rem;color:var(--muted);padding-left:20px;margin:8px 0}
 .simsteps li{margin-bottom:6px}
 a.btn.bookmarklet{display:inline-block;padding:3px 10px;cursor:grab;color:var(--accent);border-color:var(--accent);text-decoration:none}
+.addr-err{margin-top:6px;font-size:.86rem;color:var(--err)}
 .addr-actions{display:flex;flex-direction:column;gap:6px;align-items:flex-end;flex:none}
 a.btn.search{text-decoration:none;color:var(--accent);border-color:var(--accent);white-space:nowrap}
 a.btn.search:hover{background:var(--accent-soft)}
@@ -659,7 +660,10 @@ function renderRole(role,p){
     if(role.orgValue) meta.push("Structure "+role.orgValue);
     meta.push(role.id+(role.locId?" / "+role.locId:""));
     const ad=el("div",{class:"addr"}); ad.innerHTML=PIN;
-    ad.append(el("div",{class:"grow"}, el("div",{class:"lines",text:lines}), el("div",{class:"meta",text:meta.join("   ·   ")})), el("div",{class:"addr-actions"}, searchLink(role,p)));
+    const idnstBad=V.idnst(role.orgValue||"");
+    ad.append(el("div",{class:"grow"}, el("div",{class:"lines",text:lines}), el("div",{class:"meta",text:meta.join("   ·   ")}),
+      idnstBad?el("div",{class:"addr-err"},el("span",{class:"tag err",text:"IDNST manquant"})," Identifiant de structure obligatoire : cliquez sur « Modifier » pour le renseigner."):null),
+      el("div",{class:"addr-actions"}, searchLink(role,p)));
     wrap.append(ad);
   }
   if(!role.schedules.length) wrap.append(el("div",{class:"empty",text:"Aucun Schedule ne référence ce lieu d'exercice : impossible d'y ajouter des créneaux."}));
@@ -943,8 +947,10 @@ async function lookupAnnuaire(p){
     Object.assign(role,{line:a.line,postalCode:a.postalCode,city:a.city,phone:a.phone,orgValue:a.orgValue,siteName:a.siteName});
     added++;
   });
-  p.lookup={state:"ok",msg: !seen.size?"Professionnel trouvé, mais aucune adresse de structure dans l'extraction."
-    : added?`${added} lieu(x) d'activité ajouté(s) depuis l'Annuaire santé.`:"Les lieux d'activité de l'Annuaire santé sont déjà présents."};
+  const noOrg=p.roles.filter(r=>r.isNew && r.line && !r.orgValue).length;
+  p.lookup={state:noOrg?"none":"ok",msg: !seen.size?"Professionnel trouvé, mais aucune adresse de structure dans l'extraction."
+    : (added?`${added} lieu(x) d'activité ajouté(s) depuis l'Annuaire santé.`:"Les lieux d'activité de l'Annuaire santé sont déjà présents.")
+      +(noOrg?` ${noOrg} lieu(x) sans SIRET ni FINESS dans l'annuaire : renseignez l'IDNST à la main (obligatoire).`:"")};
   render(); if(added) toast(added+" adresse(s) importée(s)");
 }
 
@@ -1078,9 +1084,15 @@ function buildRole(role,p){
     if(chg("line")) loc.address.line=role.line?[role.line]:[];
     if(!(r.location||[]).some(l=>l.reference==="#"+role.locId)) r.location=[{reference:"#"+role.locId},...(r.location||[])];
   }
-  if(chg("orgValue")){
-    if(role.orgValue){ r.organization=r.organization||{}; r.organization.identifier=r.organization.identifier||{system:OID_IDNST,value:"",type:{coding:[{system:SYS_V2_0203,code:"IDNST"}]}}; r.organization.identifier.value=role.orgValue; }
-    else delete r.organization;
+  // organization est obligatoire (FrPractitionerRoleExerciceAgregateur) : il est toujours présent ; un IDNST vide bloque l'export.
+  if(!("organization" in r)){
+    const o={}; Object.keys(r).forEach(k=>{ o[k]=r[k]; if(k==="practitioner") o.organization={}; });
+    if(!("organization" in o)) o.organization={};
+    Object.keys(r).forEach(k=>delete r[k]); Object.assign(r,o);
+  }
+  if(chg("orgValue") || !r.organization.identifier){
+    r.organization.identifier=r.organization.identifier||{system:OID_IDNST,value:"",type:{coding:[{system:SYS_V2_0203,code:"IDNST"}]}};
+    r.organization.identifier.value=(role.orgValue||"").trim();
   }
   if(chg("phone")){
     const others=(r.telecom||[]).filter(t=>t.system!=="phone");
@@ -1148,8 +1160,11 @@ function validate(){
   const roles=S.practs.flatMap(p=>p.roles.map(r=>[p,r]));
   const aErr=roles.filter(([p,r])=>(r.locContained||r.isNew)&&(V.required(r.line)||V.cp(r.postalCode)||V.required(r.city)));
   res.push(aErr.length?["err",`${aErr.length} adresse(s) incomplète(s) : voie, code postal et ville obligatoires`]:["ok","Adresses complètes"]);
-  const oErr=roles.filter(([p,r])=>V.idnst(r.orgValue)||V.phone(r.phone));
-  if(oErr.length) res.push(["warn",`${oErr.length} adresse(s) sans identifiant de structure valide ou avec un téléphone mal formé`]);
+  const label=([p,r])=>[p.family||p.id,r.city||r.id].filter(Boolean).join(" – ");
+  const oErr=roles.filter(([p,r])=>V.idnst(r.orgValue));
+  res.push(oErr.length?["err",`${oErr.length} adresse(s) sans identifiant de structure (IDNST) valide, obligatoire dans PractitionerRole.organization : ${oErr.map(label).join(", ")}`]:["ok","Identifiant de structure (organization) renseigné sur chaque adresse"]);
+  const tErr=roles.filter(([p,r])=>V.phone(r.phone));
+  if(tErr.length) res.push(["warn",`${tErr.length} adresse(s) avec un téléphone mal formé : ${tErr.map(label).join(", ")}`]);
   const noSlot=roles.filter(([p,r])=>!S.slots.some(s=>r.schedules.some(x=>x.key===s.scheduleKey)));
   if(noSlot.length) res.push(["warn",`${noSlot.length} adresse(s) sans créneau`]);
   res.push(["ok",`Bundle.total = ${S.slots.length+S.orphanSlots.length} (nombre de Slot)`]);
